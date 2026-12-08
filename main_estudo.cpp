@@ -1,13 +1,20 @@
 ////////////////////////////////////////////////////////////////////////
-// MONITOR DE ESTUFA - VERSÃO PARA ESTUDO (muito comentada)
+// MONITOR E IRRIGAÇÃO DE ESTUFA - VERSÃO PARA ESTUDO (muito comentada)
 //
 // O que este programa faz, em ordem:
-//   1. Liga a tela e desenha a parte fixa do layout (uma vez só).
+//   1. Deixa a bomba DESLIGADA, liga a tela e desenha a parte fixa do layout.
 //   2. Conecta no Wi-Fi.
-//   3. A cada 0,5 segundo: lê luz e solo e atualiza os números na tela.
-//   4. A cada 2 segundos: lê o DHT11 (temperatura e umidade do ar).
-//   5. A cada 5 segundos: envia os valores atuais para o Firebase.
-//   6. A cada 60 segundos: guarda uma cópia no histórico do Firebase.
+//   3. O tempo todo: decide se liga ou desliga a bomba de água.
+//   4. A cada 0,5 segundo: lê luz e solo e atualiza os números na tela.
+//   5. A cada 2 segundos: lê o DHT11 (temperatura e umidade do ar).
+//   6. A cada 5 segundos: envia os valores atuais para o Firebase.
+//   7. A cada 60 segundos: guarda uma cópia no histórico do Firebase.
+//
+// A regra da rega, resumida:
+//   solo seco (abaixo de 30%) -> liga a bomba por 4 s -> desliga -> espera
+//   30 min para a água chegar no sensor -> olha de novo. Se regou 3 vezes
+//   seguidas e o solo continua seco, algo está errado (sem água, mangueira
+//   solta, sensor fora da terra) e o sistema para de regar sozinho.
 //
 // Arquivo: src/main.cpp
 // Precisa de: include/secrets.h  (Wi-Fi e URL do banco)
@@ -49,6 +56,51 @@ DHT dht(PINO_DHT, DHT11);
 // d'água (molhado), e coloca aqui. O Serial Monitor mostra o valor "bruto".
 const int SOLO_SECO = 3500;
 const int SOLO_MOLHADO = 1400;
+
+////////////////////////////////////////////////////////////////////////
+// BOMBA DE ÁGUA E RELÉ
+// A ESP32 não aguenta ligar uma bomba direto no pino: ela manda um sinal
+// pequeno para o RELÉ, e o relé (uma chave elétrica) liga a bomba.
+
+const int PINO_RELE = 22; // pino da ESP ligado no IN do módulo de relé
+
+// Muitos módulos de relé funcionam "ao contrário": ligam quando o pino está
+// em LOW (nível baixo) e desligam em HIGH. Se o seu for assim, deixe true.
+// Se o relé do seu módulo ligar com HIGH, troque para false.
+const bool RELE_ATIVO_EM_LOW = true;
+
+// Regras da rega. Mude estes números para ajustar o comportamento.
+const int SOLO_LIGAR_ABAIXO = 30; // % de umidade: abaixo disso o solo está seco
+
+// Quanto tempo a bomba fica ligada em cada rega. É um tempo FIXO, e não
+// "até o solo ficar úmido", porque o sensor demora para perceber a água
+// (ela leva tempo para se espalhar pela terra). Descubra a vazão da sua
+// bomba medindo num copo, e ajuste este valor pelo volume de água.
+const unsigned long TEMPO_REGA = 4000; // em milissegundos (4 s)
+
+// Tempo mínimo entre o fim de uma rega e o começo da próxima. É esse tempo
+// que dá chance da água chegar ao sensor antes de uma nova decisão.
+// O "UL" depois do número diz ao compilador que ele é "unsigned long" (um
+// número grande). Sem o UL, 30 * 60 * 1000 estoura o limite do int e dá
+// um resultado errado. Conta: 30 min x 60 s x 1000 ms.
+const unsigned long INTERVALO_MINIMO = 30UL * 60UL * 1000UL;
+
+// Quantas regas seguidas são permitidas sem o solo melhorar. Se passar
+// disso, a rega é bloqueada até o solo voltar ao normal.
+const int MAX_REGAS_SEGUIDAS = 3;
+
+// Estado da rega. São variáveis globais porque precisam lembrar o que
+// aconteceu entre uma volta do loop() e a seguinte.
+bool regando = false;  // true enquanto a bomba está ligada
+bool jaRegou = false;  // false = ainda não regou desde que a ESP ligou.
+                       // Serve para a PRIMEIRA rega não esperar os 30 min.
+bool bloqueado = false;// true depois de MAX_REGAS_SEGUIDAS sem resultado
+int regasSeguidas = 0; // quantas regas foram feitas sem o solo melhorar
+
+// Marcas de tempo (em ms desde que a ESP ligou):
+//   tInicioRega : quando a bomba foi ligada
+//   tFimRega    : quando a bomba foi desligada pela última vez
+unsigned long tInicioRega = 0, tFimRega = 0;
 
 ////////////////////////////////////////////////////////////////////////
 // TELA: CORES E LAYOUT
@@ -126,6 +178,7 @@ float temp = 0, umidAr = 0; // última leitura válida do DHT11
 int solo = 0, luz = 0;      // valores já convertidos para porcentagem (0 a 100)
 
 // Marcam se a ÚLTIMA leitura deu certo. Se for false, a tela mostra "--".
+// O soloOk também é usado pela rega: com o sensor ruim, a bomba nunca liga.
 bool dhtOk = false, soloOk = false;
 
 // Último código que o Firebase devolveu. É usado para pintar a bolinha do
@@ -139,6 +192,7 @@ int ultimoCodigoFb = 0;
 //   tDht       : DHT11 (o mais lento)
 //   tAtual     : envio dos valores atuais ao Firebase
 //   tHistorico : envio do histórico ao Firebase
+// (a rega tem os seus próprios relógios, tInicioRega e tFimRega, lá em cima)
 unsigned long tAnalogico = 0, tDht = 0, tAtual = 0, tHistorico = 0;
 
 ////////////////////////////////////////////////////////////////////////
@@ -171,6 +225,23 @@ int lerAnalogico(int pino)
         delay(2);                 // pausa curta entre as leituras
     }
     return soma / AMOSTRAS;
+}
+
+////////////////////////////////////////////////////////////////////////
+// BOMBA
+// Liga ou desliga a bomba. O resto do programa só diz bomba(true) ou
+// bomba(false) e não precisa saber se o relé é ativo em LOW ou em HIGH:
+// essa "tradução" fica toda aqui dentro, num lugar só.
+void bomba(bool ligar)
+{
+    // Tabela da tradução:
+    //   relé ativo em LOW : ligar -> pino LOW  | desligar -> pino HIGH
+    //   relé ativo em HIGH: ligar -> pino HIGH | desligar -> pino LOW
+    // Em LOW o nível é o contrário do pedido (por isso o "!"), em HIGH é igual.
+    bool nivelAlto = RELE_ATIVO_EM_LOW ? !ligar : ligar;
+
+    // digitalWrite coloca o pino em HIGH (3,3 V) ou LOW (0 V)
+    digitalWrite(PINO_RELE, nivelAlto ? HIGH : LOW);
 }
 
 ////////////////////////////////////////////////////////////////////////
@@ -260,10 +331,11 @@ void lerAnalogicos()
     // a cada 2 s).
     // printf funciona assim: %.0f = número decimal sem casas, %d = inteiro,
     // %s = texto. Cada um é trocado, na ordem, pelos valores depois da vírgula.
-    Serial.printf("T:%.0f U:%.0f Solo:%d (bruto %d) Luz:%d (bruto %d)%s%s\n",
+    Serial.printf("T:%.0f U:%.0f Solo:%d (bruto %d) Luz:%d (bruto %d)%s%s%s\n",
                   temp, umidAr, solo, soloBruto, luz, luzBruto,
                   dhtOk ? "" : " [ERRO DHT]",   // "condição ? se_verdade : se_falso"
-                  soloOk ? "" : " [ERRO SOLO]");
+                  soloOk ? "" : " [ERRO SOLO]",
+                  regando ? " [REGANDO]" : "");
 }
 
 ////////////////////////////////////////////////////////////////////////
@@ -427,10 +499,83 @@ void enviarFirebase(const char *caminho, bool sobrescrever)
 }
 
 ////////////////////////////////////////////////////////////////////////
+// REGA
+// O cérebro da irrigação. É chamada a CADA volta do loop() e decide, só
+// olhando o estado atual, o que fazer. Ela nunca usa delay(): se usasse,
+// o programa inteiro travaria durante a rega (tela parada, sem Firebase).
+//
+// Em vez disso, a função funciona como uma "máquina de dois estados":
+//   regando     -> só espera o tempo da rega acabar e desliga a bomba
+//   NÃO regando -> avalia se deve começar uma rega nova
+//
+//   agora : o valor de millis() desta volta do loop
+void controlarRega(unsigned long agora)
+{
+    // 1) ESTADO "REGANDO": só espera o tempo acabar.
+    if (regando)
+    {
+        // "agora - tInicioRega" = há quanto tempo a bomba está ligada
+        if (agora - tInicioRega >= TEMPO_REGA)
+        {
+            bomba(false);       // desliga a bomba
+            regando = false;
+            jaRegou = true;     // a partir daqui vale o intervalo mínimo
+            tFimRega = agora;   // anota quando terminou (o intervalo conta daqui)
+        }
+        return; // enquanto rega, não decide mais nada
+    }
+
+    // 2) SOLO ESTÁ BOM: zera a contagem de falhas e a trava.
+    // Se o solo chegou em 30% ou mais, a rega funcionou, então começamos
+    // do zero. (O "soloOk" evita confiar numa leitura de sensor com defeito.)
+    if (soloOk && solo >= SOLO_LIGAR_ABAIXO)
+    {
+        regasSeguidas = 0;
+        bloqueado = false;
+        return;
+    }
+
+    // 3) CONDIÇÕES EM QUE NÃO SE DEVE REGAR. Cada "return" cancela a rega.
+    if (!soloOk)
+        return; // sensor sem leitura confiável: não regar às cegas
+    if (bloqueado)
+        return; // já regou demais sem resultado: espera você olhar o sistema
+
+    // Ainda está dentro do intervalo mínimo desde a última rega? Então espera.
+    // O "jaRegou &&" faz a regra valer só depois da primeira rega: assim, logo
+    // que a ESP liga, se o solo estiver seco ela já pode regar.
+    if (jaRegou && agora - tFimRega < INTERVALO_MINIMO)
+        return;
+
+    // 4) SOLO SECO E TUDO CERTO. Antes de regar, confere o limite de regas.
+    // Se já regou MAX_REGAS_SEGUIDAS vezes e o solo continua seco, algo está
+    // errado (reservatório vazio, mangueira solta, sensor fora da terra).
+    // Sem esta trava, um defeito viraria alagamento.
+    if (regasSeguidas >= MAX_REGAS_SEGUIDAS)
+    {
+        bloqueado = true;
+        Serial.println("Rega bloqueada: o solo nao melhorou. Confira agua e sensor.");
+        return;
+    }
+
+    // Tudo certo: liga a bomba e anota o começo.
+    bomba(true);
+    regando = true;
+    tInicioRega = agora;
+    regasSeguidas++; // conta mais uma rega seguida
+    Serial.println("Bomba ligada");
+}
+
+////////////////////////////////////////////////////////////////////////
 // SETUP
 // Roda UMA vez, quando a ESP liga ou reinicia.
 void setup()
 {
+    // A bomba é a primeira coisa: o pino vira saída e já fica no nível
+    // "desligado", para a bomba não disparar por engano na partida.
+    pinMode(PINO_RELE, OUTPUT);
+    bomba(false);
+
     Serial.begin(115200); // inicia o Serial Monitor (mesma velocidade do platformio.ini)
 
     dht.begin(); // inicia o sensor DHT11
@@ -457,6 +602,11 @@ void loop()
 {
     unsigned long agora = millis();
 
+    // Tarefa 0: a rega. Fica FORA de qualquer timer de propósito: precisa
+    // rodar a cada volta para desligar a bomba na hora certa. Se ela esperasse
+    // um timer de 500 ms, a bomba poderia passar do tempo.
+    controlarRega(agora);
+
     // Tarefa 1: luz, solo e tela, a cada 0,5 segundo (500 ms).
     // Os sensores analógicos não têm limite prático de velocidade; o que
     // limita aqui é só o tempo que a leitura e o desenho levam.
@@ -477,16 +627,20 @@ void loop()
         lerDht();
     }
 
-    // Tarefa 3: envia os valores atuais ao Firebase, a cada 5 segundos
-    if (agora - tAtual >= 5000)
+    // Tarefa 3: envia os valores atuais ao Firebase, a cada 5 segundos.
+    // O "!regando" impede o envio enquanto a bomba está ligada: o envio pode
+    // travar o loop por alguns segundos e a bomba passaria do tempo.
+    // (Se o envio é pulado, o relógio tAtual não anda, e ele roda logo que a
+    // rega termina.)
+    if (!regando && agora - tAtual >= 5000)
     {
         tAtual = agora;
         enviarFirebase("/estufa/atual", true); // PUT: substitui o valor anterior
         desenharStatus();                      // atualiza a bolinha com o resultado
     }
 
-    // Tarefa 4: guarda no histórico, a cada 60 segundos
-    if (agora - tHistorico >= 60000)
+    // Tarefa 4: guarda no histórico, a cada 60 segundos (também só sem rega)
+    if (!regando && agora - tHistorico >= 60000)
     {
         tHistorico = agora;
         enviarFirebase("/estufa/historico", false); // POST: adiciona um item novo

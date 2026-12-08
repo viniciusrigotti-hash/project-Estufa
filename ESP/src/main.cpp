@@ -18,6 +18,21 @@ const int PINO_SOLO = 35;
 
 DHT dht(PINO_DHT, DHT11);
 
+// pino do relé e configuração da bomba
+const int PINO_RELE = 22;
+const bool RELE_ATIVO_EM_LOW = true;   // true se o seu relé liga com LOW
+
+const int SOLO_LIGAR_ABAIXO = 30;                              // % de umidade
+const unsigned long TEMPO_REGA = 10000;                         // ms com a bomba ligada
+const unsigned long INTERVALO_MINIMO = 30UL * 60UL * 1000UL;   // 30 min entre regas
+const int MAX_REGAS_SEGUIDAS = 3;
+
+bool regando = false;
+bool jaRegou = false;         // false = ainda não regou desde que ligou: pode regar direto
+bool bloqueado = false;       // true depois de MAX_REGAS_SEGUIDAS sem resultado
+int regasSeguidas = 0;
+unsigned long tInicioRega = 0, tFimRega = 0;
+
 // calibração do sensor de umidade do solo (valores brutos do analogRead)
 const int SOLO_SECO = 3500;
 const int SOLO_MOLHADO = 1400;
@@ -107,6 +122,14 @@ int lerAnalogico(int pino)
 }
 
 ////////////////////////////////////////////////////////////////////////
+// ligar a bomba
+void bomba(bool ligar)
+{
+    bool nivelAlto = RELE_ATIVO_EM_LOW ? !ligar : ligar;
+    digitalWrite(PINO_RELE, nivelAlto ? HIGH : LOW);
+}
+
+////////////////////////////////////////////////////////////////////////
 // wifi
 void conectarWifi()
 {
@@ -160,10 +183,11 @@ void lerAnalogicos()
     int luzBruto = lerAnalogico(PINO_LUZ);
     luz = constrain(map(luzBruto, 0, 4095, 100, 0), 0, 100);
 
-    Serial.printf("T:%.0f U:%.0f Solo:%d (bruto %d) Luz:%d (bruto %d)%s%s\n",
+    Serial.printf("T:%.0f U:%.0f Solo:%d (bruto %d) Luz:%d (bruto %d)%s%s%s\n",
                     temp, umidAr, solo, soloBruto, luz, luzBruto,
                     dhtOk ? "" : " [ERRO DHT]",
-                    soloOk ? "" : " [ERRO SOLO]");
+                    soloOk ? "" : " [ERRO SOLO]",
+                    regando ? " [REGANDO]" : "");
 }
 
 ////////////////////////////////////////////////////////////////////////
@@ -274,9 +298,58 @@ void enviarFirebase(const char *caminho, bool sobrescrever)
 }
 
 ////////////////////////////////////////////////////////////////////////
+// dar uma regada
+void controlarRega(unsigned long agora)
+{
+    // 1) regando: espera o tempo acabar
+    if (regando)
+    {
+        if (agora - tInicioRega >= TEMPO_REGA)
+        {
+            bomba(false);
+            regando = false;
+            jaRegou = true;
+            tFimRega = agora;
+        }
+        return;
+    }
+
+    // 2) solo está bem, zera a contagem de erros
+    if (soloOk && solo >= SOLO_LIGAR_ABAIXO)
+    {
+        regasSeguidas = 0;
+        bloqueado = false;
+        return;
+    }
+
+    // 3) condições pra não regar
+    if (!soloOk) return;                                  // sensor sem leitura confiável
+    if (bloqueado) return;                                // já regou demais sem resultado
+    // a primeira rega depois de ligar não espera intervalo nenhum
+    if (jaRegou && agora - tFimRega < INTERVALO_MINIMO) return;
+
+    // 4) solo seco e tudo certo: começa a regar
+    if (regasSeguidas >= MAX_REGAS_SEGUIDAS)
+    {
+        bloqueado = true;
+        Serial.println("Rega bloqueada: o solo nao melhorou. Confira agua e sensor.");
+        return;
+    }
+
+    bomba(true);
+    regando = true;
+    tInicioRega = agora;
+    regasSeguidas++;
+    Serial.println("Bomba ligada");
+}
+
+////////////////////////////////////////////////////////////////////////
 // setup
 void setup()
 {
+    pinMode(PINO_RELE, OUTPUT);  // primeiro vira saída...
+    bomba(false);                // ...e já fica no nível "desligado"
+
     Serial.begin(115200);
 
     dht.begin();
@@ -295,6 +368,7 @@ void setup()
 void loop()
 {
     unsigned long agora = millis();
+    controlarRega(agora);
 
     // luz, solo e tela: a cada 500 ms
     if (agora - tAnalogico >= 500)
@@ -311,9 +385,9 @@ void loop()
         lerDht();
     }
 
-
-    // firebase: valor atual a cada 10 s
-    if (agora - tAtual >= 5000)
+    // firebase: valor atual a cada 5 s (não envia enquanto a bomba está ligada,
+    // porque o envio pode travar o loop e atrasar o desligamento)
+    if (!regando && agora - tAtual >= 5000)
     {
         tAtual = agora;
         enviarFirebase("/estufa/atual", true);
@@ -321,7 +395,7 @@ void loop()
     }
 
     // firebase: histórico a cada 60 s
-    if (agora - tHistorico >= 60000)
+    if (!regando && agora - tHistorico >= 60000)
     {
         tHistorico = agora;
         enviarFirebase("/estufa/historico", false);

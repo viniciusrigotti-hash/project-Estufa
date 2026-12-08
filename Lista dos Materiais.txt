@@ -1,0 +1,10 @@
+Lista dos Materiais
+
+ESP32 DevKit
+Módulo sensor de luminosidade LDR com LM393
+Sensor capacitivo de umidade do solo v2.0.0
+Sensor de temperatura e umidade do ar
+Display Lcd Tft Ili9341 Colorido 2.8"
+Módulo Relé 2 Canais 5V com Optoacoplador
+Bomba de água 5V
+Cabos jumper Macho Femea + Femea Femea
